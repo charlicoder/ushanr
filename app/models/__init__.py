@@ -9,6 +9,7 @@ from app.models.audit import AuditLog  # noqa: F401
 from app.models.bank import BankAccount, BankStatement, BankStatementLine  # noqa: F401
 from app.models.budget import Budget, BudgetLine  # noqa: F401
 from app.models.company import Company  # noqa: F401
+from app.models.customer_analytics import AnalyticsSyncRun, AnalyticsVoucherEvent  # noqa: F401
 from app.models.currency import Currency, CurrencyRate  # noqa: F401
 from app.models.feedback import Feedback  # noqa: F401
 from app.models.fiscal import AccountingPeriod, FiscalYear  # noqa: F401

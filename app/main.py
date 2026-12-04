@@ -5,6 +5,7 @@ FastAPI application factory with lifespan management.
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -88,10 +89,23 @@ async def lifespan(app: FastAPI):
 
     get_session_factory()
 
+    # Start nightly customer & gift voucher analytics scheduler (default 1:00 AM Asia/Kuwait)
+    analytics_task: asyncio.Task | None = None
+    if settings.ANALYTICS_SYNC_ENABLED:
+        from app.workers.analytics_scheduler import run_analytics_scheduler_forever
+
+        analytics_task = asyncio.create_task(run_analytics_scheduler_forever())
+
     yield
 
     # ── Shutdown ──────────────────────────────────────────────────────────
     logger.info("service_shutting_down")
+    if analytics_task is not None:
+        analytics_task.cancel()
+        try:
+            await analytics_task
+        except (asyncio.CancelledError, Exception):
+            pass
     await dispose_engine()
     logger.info("service_stopped")
 

@@ -7,6 +7,7 @@ All configuration is sourced from environment variables / .env file.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import AliasChoices, Field, PostgresDsn, field_validator
@@ -15,7 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(Path(__file__).resolve().parents[2] / ".env"), ".env"),
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore",
@@ -210,6 +211,34 @@ class Settings(BaseSettings):
     INTERNAL_API_KEY: str = Field(
         default="ushanr-internal-secret-change-in-prod",
         description="Shared secret for internal service-to-service endpoints (X-Internal-Key header).",
+    )
+
+    # ── Customer & Gift Voucher Analytics (Nightly Sync Job) ──────────────
+    ANALYTICS_SYNC_ENABLED: bool = Field(
+        default=True,
+        description="Enable nightly scheduled sync of gift voucher customer analytics into ushanr.",
+    )
+    ANALYTICS_SYNC_HOUR: int = Field(
+        default=1,
+        ge=0,
+        le=23,
+        description="Hour of day (0-23) in ANALYTICS_SYNC_TIMEZONE to run the nightly analytics sync (default 1 = 1:00 AM).",
+    )
+    ANALYTICS_SYNC_MINUTE: int = Field(
+        default=0,
+        ge=0,
+        le=59,
+        description="Minute of hour (0-59) to run the nightly analytics sync (default 0).",
+    )
+    ANALYTICS_SYNC_TIMEZONE: str = Field(
+        default="Asia/Kuwait",
+        description="IANA timezone for the nightly analytics sync schedule.",
+    )
+    ANALYTICS_SYNC_TIMEOUT: float = Field(
+        default=60.0,
+        ge=5.0,
+        le=300.0,
+        description="HTTP timeout in seconds when pulling vouchers from ushbooknpay.",
     )
 
 

@@ -10,6 +10,7 @@ from fastapi import APIRouter
 from app.api.v1.endpoints import (
     accounts,
     analytic,
+    analytics,
     assets,
     bank,
     budgets,
@@ -71,3 +72,6 @@ api_router.include_router(internal.router, prefix="/internal", tags=["Internal"]
 
 # Workforce (therapist) history & analytics
 api_router.include_router(workforce.router, prefix="/workforce", tags=["Workforce"])
+
+# Customer & Marketing Analytics
+api_router.include_router(analytics.router, prefix="/analytics", tags=["Analytics"])
