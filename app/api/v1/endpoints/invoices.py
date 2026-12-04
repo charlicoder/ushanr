@@ -29,7 +29,7 @@ from app.api.v1.deps import get_optional_company_id
 from app.core.database import get_db
 from app.core.exceptions import ANRBaseError, EntryAlreadyPostedError
 from app.core.logging import get_logger
-from app.core.security import require_permission
+from app.core.security import require_any_permission, require_permission
 from app.models.account import Account
 from app.models.invoice import Invoice, InvoiceLine, InvoiceState, InvoiceType
 from app.models.journal_entry import EntryState, JournalEntry
@@ -129,9 +129,20 @@ def _compute_line_totals(
     return subtotal, tax_amount, total
 
 
+_INVOICE_READ_PERMS = (
+    "invoices.list",
+    "invoices.view",
+    "deskmenu.finance.invoices_and_bills",
+    "deskmenu.bookings.print_receipt",
+    "deskmenu.bookings.payments",
+    "deskmenu.bookings.make_payment",
+    "deskmenu.bookings.booking_list",
+)
+
+
 @router.get("/", summary="List invoices / bills")
 async def list_invoices(
-    _: dict = Depends(require_permission("invoices.list")),
+    _: dict = Depends(require_any_permission(*_INVOICE_READ_PERMS)),
     company_id: UUID | None = Depends(get_optional_company_id),
     invoice_type: str | None = Query(None),
     state: str | None = Query(None),
@@ -339,7 +350,7 @@ async def create_invoice(
 @router.get("/{invoice_id}/", summary="Get invoice detail")
 async def get_invoice(
     invoice_id: UUID,
-    _: dict = Depends(require_permission("invoices.view")),
+    _: dict = Depends(require_any_permission(*_INVOICE_READ_PERMS)),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     result = await db.execute(

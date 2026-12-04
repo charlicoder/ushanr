@@ -332,6 +332,66 @@ async def _fetch_codenames_from_ushauth(
     return codenames
 
 
+def require_any_permission(*codenames: str):
+    """
+    FastAPI dependency factory: verifies the authenticated user holds AT LEAST ONE
+    of the given RBAC permission codenames. Superusers bypass all checks.
+    """
+    required_set = tuple(codenames)
+
+    async def _check(
+        request: Request,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+        settings: Settings = Depends(get_settings),
+    ) -> dict[str, Any]:
+        if credentials is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+            )
+
+        claims = await authenticate_token(credentials.credentials, settings, request)
+
+        if claims.get("is_superuser"):
+            return claims
+
+        granted = await _fetch_codenames_from_ushauth(
+            credentials.credentials, settings, _request_app_token(request)
+        )
+
+        if granted is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "PERMISSION_DENIED",
+                    "message": f"One of permissions {list(required_set)} is required.",
+                    "required": list(required_set),
+                    "reason": "no_employee_profile",
+                },
+            )
+
+        if granted == ["*"] or any(c in granted for c in required_set):
+            return claims
+
+        logger.warning(
+            "ushanr_permission_denied",
+            required=list(required_set),
+            user_id=claims.get("user_id") or claims.get("sub"),
+            granted_count=len(granted),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "PERMISSION_DENIED",
+                "message": f"One of permissions {list(required_set)} is required.",
+                "required": list(required_set),
+                "reason": "role_lacks_permission",
+            },
+        )
+
+    return _check
+
+
 def require_permission(codename: str):
     """
     FastAPI dependency factory: verifies the authenticated user holds a specific
