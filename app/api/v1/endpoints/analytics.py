@@ -104,9 +104,9 @@ async def get_customer_voucher_analytics(
         default=None,
         description="Optional channel filter: all | ushweb | ushdesk | ushspa | other",
     ),
-    bucket: str | None = Query(
-        default=None,
-        description="Optional status bucket filter: all | success | pending",
+    category: str | None = Query(
+        default="all",
+        description="Optional type filter: all | gift_voucher | home_service",
     ),
     db: AsyncSession = Depends(get_db),
     _: dict[str, Any] = Depends(_require_view),
@@ -131,12 +131,12 @@ async def get_customer_voucher_analytics(
         date_from=start_d,
         date_to=end_d,
         channel=channel,
-        bucket=bucket,
+        category=category,
     )
     return {"success": True, "data": data}
 
 
-@router.post("/customers/sync/", summary="Trigger manual Gift Voucher Analytics sync")
+@router.post("/customers/sync/", summary="Trigger manual Paid Gift Voucher & Home Service Analytics sync")
 @router.post("/customers/sync", include_in_schema=False)
 async def trigger_manual_analytics_sync(
     db: AsyncSession = Depends(get_db),
@@ -164,7 +164,10 @@ async def trigger_manual_analytics_sync(
 
     return {
         "success": True,
-        "message": f"Synced {run['vouchers_stored']} success/pending gift vouchers (out of {run['vouchers_fetched']} total).",
+        "message": (
+            f"Synced {run['vouchers_stored']} paid gift vouchers and "
+            f"{run.get('home_services_stored', 0)} paid home services."
+        ),
         "data": run,
     }
 

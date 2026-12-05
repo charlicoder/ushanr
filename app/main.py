@@ -71,6 +71,21 @@ async def lifespan(app: FastAPI):
                 )
                 await conn.execute(
                     sa.text(
+                        "ALTER TABLE analytics_voucher_events ADD COLUMN IF NOT EXISTS redeemed_at TIMESTAMPTZ;"
+                    )
+                )
+                await conn.execute(
+                    sa.text(
+                        "ALTER TABLE analytics_voucher_events ADD COLUMN IF NOT EXISTS redeemed_booking_id VARCHAR(64);"
+                    )
+                )
+                await conn.execute(
+                    sa.text(
+                        "ALTER TABLE analytics_sync_runs ADD COLUMN IF NOT EXISTS home_services_stored INTEGER NOT NULL DEFAULT 0;"
+                    )
+                )
+                await conn.execute(
+                    sa.text(
                         """
                         UPDATE journal_entries
                         SET state = 'paid'
