@@ -20,7 +20,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -31,7 +31,7 @@ from app.core.exceptions import ANRBaseError, EntryAlreadyPostedError
 from app.core.logging import get_logger
 from app.core.security import require_any_permission, require_permission
 from app.models.account import Account
-from app.models.invoice import Invoice, InvoiceLine, InvoiceState, InvoiceType
+from app.models.invoice import Invoice, InvoiceLine, InvoiceState, InvoiceType, VoucherInvoiceSettlement
 from app.models.journal_entry import EntryState, JournalEntry
 from app.models.partner import Partner
 from app.services.double_entry import JournalEntryData, JournalItemData, double_entry_engine
@@ -107,6 +107,11 @@ def _invoice_to_dict(inv: Invoice) -> dict:
         "source_document_type": inv.source_document_type,
         "source_document_id": inv.source_document_id,
         "source_document_ref": inv.source_document_ref,
+        "parent_booking_id": inv.parent_booking_id,
+        "invoice_role": inv.invoice_role,
+        "voucher_amount_settled": float(inv.voucher_amount_settled or 0),
+        "voucher_amount_remaining": float(inv.voucher_amount_remaining or 0),
+        "voucher_settlement_status": inv.voucher_settlement_status,
         "notes": inv.notes,
         "created_at": inv.created_at.isoformat() if inv.created_at else None,
         "updated_at": inv.updated_at.isoformat() if inv.updated_at else None,
@@ -149,6 +154,8 @@ async def list_invoices(
     partner_id: UUID | None = Query(None),
     date_from: date | None = Query(None),
     date_to: date | None = Query(None),
+    parent_booking_id: str | None = Query(None),
+    invoice_role: str | None = Query(None),
     search: str | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=200),
@@ -174,6 +181,15 @@ async def list_invoices(
         q = q.where(Invoice.invoice_date >= date_from)
     if date_to:
         q = q.where(Invoice.invoice_date <= date_to)
+    if parent_booking_id:
+        q = q.where(
+            or_(
+                Invoice.parent_booking_id == parent_booking_id,
+                (Invoice.source_document_type == "booking") & (Invoice.source_document_id == parent_booking_id),
+            )
+        )
+    if invoice_role:
+        q = q.where(Invoice.invoice_role == invoice_role)
     if search:
         q = q.where(
             (Invoice.name.ilike(f"%{search}%")) | (Invoice.reference.ilike(f"%{search}%"))
@@ -347,6 +363,64 @@ async def create_invoice(
     return {"success": True, "data": _invoice_to_dict(invoice)}
 
 
+async def _enrich_invoice_with_settlements(db: AsyncSession, inv: Invoice) -> dict:
+    payload_dict = _invoice_to_dict(inv)
+
+    stl_out_res = await db.execute(
+        select(VoucherInvoiceSettlement)
+        .where(
+            VoucherInvoiceSettlement.voucher_invoice_id == inv.id,
+            VoucherInvoiceSettlement.is_reversed.is_(False),
+        )
+        .order_by(VoucherInvoiceSettlement.settled_at.asc())
+    )
+    voucher_settlements = []
+    for stl in stl_out_res.scalars().all():
+        bk_inv = await db.get(Invoice, stl.booking_invoice_id) if stl.booking_invoice_id else None
+        voucher_settlements.append(
+            {
+                "id": str(stl.id),
+                "booking_invoice_id": str(stl.booking_invoice_id) if stl.booking_invoice_id else None,
+                "booking_invoice_name": bk_inv.name if bk_inv else None,
+                "booking_invoice_state": bk_inv.state if bk_inv else None,
+                "settlement_payment_id": str(stl.settlement_payment_id) if stl.settlement_payment_id else None,
+                "booking_id": stl.booking_id,
+                "booking_number": stl.booking_number,
+                "amount": float(stl.amount),
+                "currency_code": stl.currency_code,
+                "settled_at": stl.settled_at.isoformat() if stl.settled_at else None,
+                "notes": stl.notes,
+            }
+        )
+    payload_dict["voucher_settlements"] = voucher_settlements
+
+    stl_in_res = await db.execute(
+        select(VoucherInvoiceSettlement)
+        .where(
+            VoucherInvoiceSettlement.booking_invoice_id == inv.id,
+            VoucherInvoiceSettlement.is_reversed.is_(False),
+        )
+        .limit(1)
+    )
+    stl_in = stl_in_res.scalar_one_or_none()
+    if stl_in is not None:
+        vou_inv = await db.get(Invoice, stl_in.voucher_invoice_id)
+        payload_dict["settled_by_voucher"] = {
+            "settlement_id": str(stl_in.id),
+            "voucher_invoice_id": str(stl_in.voucher_invoice_id),
+            "voucher_invoice_name": vou_inv.name if vou_inv else None,
+            "voucher_id": stl_in.voucher_id,
+            "voucher_number": stl_in.voucher_number,
+            "settlement_payment_id": str(stl_in.settlement_payment_id) if stl_in.settlement_payment_id else None,
+            "amount": float(stl_in.amount),
+            "settled_at": stl_in.settled_at.isoformat() if stl_in.settled_at else None,
+        }
+    else:
+        payload_dict["settled_by_voucher"] = None
+
+    return payload_dict
+
+
 @router.get("/{invoice_id}/", summary="Get invoice detail")
 async def get_invoice(
     invoice_id: UUID,
@@ -375,7 +449,7 @@ async def get_invoice(
     if needs_commit:
         await db.commit()
 
-    return {"success": True, "data": _invoice_to_dict(inv)}
+    return {"success": True, "data": await _enrich_invoice_with_settlements(db, inv)}
 
 
 @router.put("/{invoice_id}/", summary="Update draft invoice")

@@ -41,6 +41,7 @@ class PaymentMethod(str, Enum):
     TAP = "TAP"
     MYFATOORAH = "MyFatoorah"
     DEEMA = "Deema"
+    GIFT_VOUCHER = "gift_voucher"
     OTHER = "other"
 
 
@@ -63,6 +64,15 @@ class Payment(UUIDPrimaryKeyMixin, CompanyMixin, TimestampMixin, Base):
     reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
     refund_number: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     is_refund: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    is_voucher_settlement: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    source_voucher_invoice_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoices.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     payment_type: Mapped[str] = mapped_column(
         String(20), nullable=False, default=PaymentType.INBOUND.value, index=True
     )

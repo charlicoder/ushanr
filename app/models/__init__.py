@@ -17,7 +17,7 @@ from app.models.customer_analytics import (  # noqa: F401
 from app.models.currency import Currency, CurrencyRate  # noqa: F401
 from app.models.feedback import Feedback  # noqa: F401
 from app.models.fiscal import AccountingPeriod, FiscalYear  # noqa: F401
-from app.models.invoice import Invoice, InvoiceLine, InvoiceTax  # noqa: F401
+from app.models.invoice import Invoice, InvoiceLine, InvoiceTax, VoucherInvoiceSettlement  # noqa: F401
 from app.models.journal import Journal  # noqa: F401
 from app.models.journal_entry import JournalEntry, JournalItem  # noqa: F401
 from app.models.partner import Partner  # noqa: F401

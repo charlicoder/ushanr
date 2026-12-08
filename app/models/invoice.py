@@ -23,10 +23,10 @@ Accounting role note:
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Boolean, Date, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -56,6 +56,20 @@ class PaymentTerms(str, Enum):
     NET_60 = "net_60"
     NET_90 = "net_90"
     CUSTOM = "custom"
+
+
+class InvoiceRole(str, Enum):
+    STANDARD = "standard"
+    GIFT_VOUCHER = "gift_voucher"
+    VOUCHER_REDEMPTION = "voucher_redemption"
+    ADDITIONAL_SERVICE = "additional_service"
+
+
+class VoucherSettlementStatus(str, Enum):
+    NONE = "none"
+    UNSETTLED = "unsettled"
+    PARTIALLY_SETTLED = "partially_settled"
+    FULLY_SETTLED = "fully_settled"
 
 
 class Invoice(UUIDPrimaryKeyMixin, CompanyMixin, TimestampMixin, SoftDeleteMixin, Base):
@@ -128,6 +142,29 @@ class Invoice(UUIDPrimaryKeyMixin, CompanyMixin, TimestampMixin, SoftDeleteMixin
     source_document_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     source_document_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_document_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Multi-invoice booking linkage & IFRS 15 gift voucher settlement tracking
+    parent_booking_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    invoice_role: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default=InvoiceRole.STANDARD.value,
+        server_default=InvoiceRole.STANDARD.value,
+        index=True,
+    )
+    voucher_amount_settled: Mapped[float] = mapped_column(
+        Numeric(20, 3), nullable=False, default=0, server_default="0.000"
+    )
+    voucher_amount_remaining: Mapped[float] = mapped_column(
+        Numeric(20, 3), nullable=False, default=0, server_default="0.000"
+    )
+    voucher_settlement_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=VoucherSettlementStatus.NONE.value,
+        server_default=VoucherSettlementStatus.NONE.value,
+        index=True,
+    )
 
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -216,3 +253,56 @@ class InvoiceTax(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     def __repr__(self) -> str:
         return f"<InvoiceTax {self.tax_name} {self.tax_amount}>"
+
+
+class VoucherInvoiceSettlement(UUIDPrimaryKeyMixin, CompanyMixin, TimestampMixin, Base):
+    """
+    Subledger settlement link between a Gift Voucher Invoice (deferred revenue
+    liability 230000) and a Booking Redemption Invoice (recognized revenue 401000).
+
+    Supports both full and partial voucher redemptions across multiple bookings.
+    """
+    __tablename__ = "voucher_invoice_settlements"
+
+    voucher_invoice_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    booking_invoice_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoices.id", ondelete="CASCADE"),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+    settlement_payment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("anr_payments.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    voucher_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    voucher_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    booking_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    booking_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+    amount: Mapped[float] = mapped_column(Numeric(20, 3), nullable=False)
+    currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="KWD")
+    settled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    is_reversed: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    def __repr__(self) -> str:
+        return (
+            f"<VoucherInvoiceSettlement vou_inv={self.voucher_invoice_id} "
+            f"bk_inv={self.booking_invoice_id} {self.amount}>"
+        )

@@ -35,7 +35,14 @@ from app.core.database import get_db
 from app.core.logging import get_logger
 from app.models.account import Account, AccountType
 from app.models.company import Company
-from app.models.invoice import Invoice, InvoiceState, InvoiceType
+from app.models.invoice import (
+    Invoice,
+    InvoiceRole,
+    InvoiceState,
+    InvoiceType,
+    VoucherInvoiceSettlement,
+    VoucherSettlementStatus,
+)
 from app.models.journal import Journal, JournalType
 from app.models.journal_entry import EntryState, JournalEntry
 from app.models.partner import Partner, PartnerType
@@ -44,6 +51,11 @@ from app.services.invoice_service import (
     CreateInvoiceData,
     InvoiceLineData,
     InvoiceService,
+)
+from app.services.voucher_settlement_service import (
+    VOUCHER_LIABILITY_CODE,
+    VoucherSettlementService,
+    resolve_account_by_code,
 )
 from app.utils.timezone import local_today
 
@@ -132,6 +144,49 @@ class CreateInvoiceFromSourceRequest(BaseModel):
     amount_paid: Decimal | None = Field(default=None, description="Amount already paid")
     payment_id: str | None = Field(default=None, description="Payment UUID / external payment reference")
     payment_reference: str | None = Field(default=None, description="Payment reference")
+    parent_booking_id: str | None = Field(default=None, description="Parent booking UUID for multi-invoice bookings")
+    invoice_role: str | None = Field(default=None, description="standard | gift_voucher | voucher_redemption | additional_service")
+    allow_unpaid: bool = Field(default=False, description="Allow creating an unpaid (posted) invoice e.g. booking_extra_service")
+    account_code: str | None = Field(default=None, description="Optional GL account code override e.g. 230000")
+
+
+class SettleBookingFromVoucherRequest(BaseModel):
+    """Create a booking redemption invoice and settle it against the parent gift voucher invoice."""
+    company_id: UUID | str | None = None
+    partner_id: UUID | str
+    journal_id: UUID | str | None = None
+    invoice_date: date | None = None
+    booking_id: str
+    booking_number: str = ""
+    voucher_id: str
+    voucher_number: str | None = None
+    voucher_invoice_id: UUID | str | None = None
+    currency_code: str = "KWD"
+    settlement_amount: Decimal | None = None
+    notes: str | None = None
+    lines: list[InvoiceLineIn]
+
+
+class SettleBookingFromVoucherResponse(BaseModel):
+    settlement_id: UUID
+    booking_invoice_id: UUID
+    booking_invoice_name: str | None
+    booking_invoice_state: str
+    booking_invoice_total: Decimal
+    settlement_payment_id: UUID
+    settlement_payment_name: str | None
+    voucher_invoice_id: UUID
+    voucher_invoice_name: str | None
+    voucher_amount_total: Decimal
+    voucher_amount_settled: Decimal
+    voucher_amount_remaining: Decimal
+    voucher_settlement_status: str
+    already_settled: bool = False
+
+
+class ReverseVoucherSettlementRequest(BaseModel):
+    booking_id: str
+    reason: str = "Booking cancelled"
 
 
 class InvoiceCreatedResponse(BaseModel):
@@ -423,9 +478,15 @@ async def create_invoice_from_source(
             amount_total=Decimal(str(existing_invoice.amount_total)),
         )
 
-    # In our system invoices are only created after payment (payment_status=success/paid).
-    # Disallow creating invoices for unpaid or pending source documents.
-    if is_explicitly_unpaid or not is_paid_signal:
+    # In our system regular booking/voucher invoices are created after payment,
+    # EXCEPT supplementary additional-service invoices on an existing booking
+    # (source_document_type='booking_extra_service' or allow_unpaid=True) which start
+    # as 'posted' (pending payment) until the customer pays for the added service.
+    allow_unpaid_doc = (
+        body.allow_unpaid is True
+        or body.source_document_type == "booking_extra_service"
+    )
+    if (is_explicitly_unpaid or not is_paid_signal) and not allow_unpaid_doc:
         logger.info(
             "internal_invoice_creation_skipped_unpaid",
             source_type=body.source_document_type,
@@ -516,12 +577,28 @@ async def create_invoice_from_source(
         def_acct_any = first_acct_any.scalar_one_or_none()
         return def_acct_any.id if def_acct_any else None
 
-    # Ensure line accounts exist, fallback to first active revenue account if needed
+    # IFRS 15: Gift voucher purchases credit Deferred Revenue / Gift Voucher Liability (230000),
+    # not P&L service revenue. Revenue is recognized when the voucher is redeemed on a booking.
+    is_gift_voucher_doc = body.source_document_type in ("gift_voucher", "gift_voucher_purchase")
+    voucher_liability_acct_id: UUID | None = None
+    if is_gift_voucher_doc or body.account_code:
+        target_code = body.account_code or VOUCHER_LIABILITY_CODE
+        liab_acct = await resolve_account_by_code(
+            session,
+            effective_company_id,
+            target_code,
+            AccountType.LIABILITY.value if is_gift_voucher_doc else AccountType.REVENUE.value,
+        )
+        if liab_acct is not None:
+            voucher_liability_acct_id = liab_acct.id
+
+    # Ensure line accounts exist, fallback to liability (for vouchers) or first active revenue account
     lines = []
-    default_account_id = None
+    default_account_id = voucher_liability_acct_id
     input_lines = body.lines or []
     if not input_lines:
-        default_account_id = await _get_default_revenue_account_id()
+        if default_account_id is None:
+            default_account_id = await _get_default_revenue_account_id()
         lines.append(
             InvoiceLineData(
                 account_id=default_account_id,
@@ -533,22 +610,25 @@ async def create_invoice_from_source(
         )
     else:
         for ln in input_lines:
-            target_acct_id = _safe_uuid(ln.account_id) or ln.account_id
-            acct_exists = None
-            if target_acct_id:
-                acct_res = await session.execute(
-                    select(Account).where(
-                        Account.id == target_acct_id,
-                        Account.is_active.is_(True),
-                        Account.is_deleted.is_(False),
+            if is_gift_voucher_doc and voucher_liability_acct_id is not None:
+                target_acct_id = voucher_liability_acct_id
+            else:
+                target_acct_id = _safe_uuid(ln.account_id) or ln.account_id
+                acct_exists = None
+                if target_acct_id:
+                    acct_res = await session.execute(
+                        select(Account).where(
+                            Account.id == target_acct_id,
+                            Account.is_active.is_(True),
+                            Account.is_deleted.is_(False),
+                        )
                     )
-                )
-                acct_exists = acct_res.scalar_one_or_none()
-            if acct_exists is None:
-                if default_account_id is None:
-                    default_account_id = await _get_default_revenue_account_id()
-                if default_account_id:
-                    target_acct_id = default_account_id
+                    acct_exists = acct_res.scalar_one_or_none()
+                if acct_exists is None:
+                    if default_account_id is None:
+                        default_account_id = await _get_default_revenue_account_id()
+                    if default_account_id:
+                        target_acct_id = default_account_id
 
             lines.append(
                 InvoiceLineData(
@@ -595,6 +675,27 @@ async def create_invoice_from_source(
 
     try:
         invoice = await svc.create_invoice(data)
+        # Set multi-invoice booking linkage & IFRS 15 voucher settlement fields
+        if body.parent_booking_id:
+            invoice.parent_booking_id = str(body.parent_booking_id)
+        elif body.source_document_type == "booking" and body.source_document_id:
+            invoice.parent_booking_id = str(body.source_document_id)
+
+        if body.invoice_role:
+            invoice.invoice_role = body.invoice_role
+        elif is_gift_voucher_doc:
+            invoice.invoice_role = InvoiceRole.GIFT_VOUCHER.value
+        elif body.source_document_type == "booking_extra_service":
+            invoice.invoice_role = InvoiceRole.ADDITIONAL_SERVICE.value
+
+        if is_gift_voucher_doc:
+            invoice.voucher_amount_settled = 0.0
+            invoice.voucher_amount_remaining = float(invoice.amount_total)
+            invoice.voucher_settlement_status = VoucherSettlementStatus.UNSETTLED.value
+
+        session.add(invoice)
+        await session.flush()
+
         invoice = await svc.post_invoice(invoice.id, posted_by="ushnotice")
         if is_paid_signal and invoice.journal_entry_id:
             je = await session.get(JournalEntry, invoice.journal_entry_id)
@@ -696,6 +797,213 @@ async def mark_invoice_paid_endpoint(
         state=inv.state,
         amount_total=Decimal(str(inv.amount_total)),
     )
+
+
+@router.post(
+    "/invoices/settle-from-voucher/",
+    response_model=SettleBookingFromVoucherResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a booking redemption invoice and settle it against the gift voucher invoice",
+)
+async def settle_booking_from_voucher_endpoint(
+    body: SettleBookingFromVoucherRequest,
+    _: None = InternalAuth,
+    session: AsyncSession = Depends(get_db),
+) -> SettleBookingFromVoucherResponse:
+    # Resolve active company
+    effective_company_id = _safe_uuid(body.company_id) if body.company_id else None
+    if effective_company_id:
+        c_res = await session.execute(
+            select(Company).where(Company.id == effective_company_id, Company.is_active.is_(True))
+        )
+        if c_res.scalar_one_or_none() is None:
+            effective_company_id = None
+    if effective_company_id is None:
+        c_first = await session.execute(
+            select(Company).where(Company.is_active.is_(True)).order_by(Company.created_at.asc()).limit(1)
+        )
+        comp = c_first.scalar_one_or_none()
+        if comp is None:
+            raise HTTPException(status_code=500, detail="No active company configured in ushanr.")
+        effective_company_id = comp.id
+
+    # Resolve default revenue account for booking lines (401000)
+    rev_acct = await resolve_account_by_code(
+        session, effective_company_id, "401000", AccountType.REVENUE.value
+    )
+    if rev_acct is None:
+        raise HTTPException(status_code=500, detail="No active revenue account configured in ushanr.")
+
+    # Validate caller-supplied journal_id against active journals; if invalid, let
+    # VoucherSettlementService resolve the voucher invoice's / company's Sale journal.
+    validated_journal_id = _safe_uuid(body.journal_id)
+    if validated_journal_id is not None:
+        j_res = await session.execute(
+            select(Journal).where(
+                Journal.id == validated_journal_id,
+                Journal.is_active.is_(True),
+            )
+        )
+        if j_res.scalar_one_or_none() is None:
+            validated_journal_id = None
+
+    lines: list[InvoiceLineData] = []
+    for ln in (body.lines or []):
+        acct_id = _safe_uuid(ln.account_id)
+        if acct_id is not None:
+            a_res = await session.execute(
+                select(Account).where(
+                    Account.id == acct_id,
+                    Account.is_active.is_(True),
+                    Account.is_deleted.is_(False),
+                )
+            )
+            if a_res.scalar_one_or_none() is None:
+                acct_id = None
+        lines.append(
+            InvoiceLineData(
+                account_id=acct_id or rev_acct.id,
+                name=ln.name,
+                quantity=ln.quantity,
+                unit_price=ln.unit_price,
+                discount=ln.discount,
+                tax_id=_safe_uuid(ln.tax_id) if ln.tax_id else None,
+                analytic_account_id=_safe_uuid(ln.analytic_account_id) if ln.analytic_account_id else None,
+                product_id=ln.product_id,
+            )
+        )
+    if not lines:
+        lines.append(
+            InvoiceLineData(
+                account_id=rev_acct.id,
+                name=f"Voucher Redemption — {body.booking_number or body.booking_id}",
+                quantity=Decimal("1"),
+                unit_price=body.settlement_amount or Decimal("0"),
+                discount=Decimal("0"),
+            )
+        )
+
+    effective_partner_id = _safe_uuid(body.partner_id)
+    if effective_partner_id is None:
+        raise HTTPException(status_code=400, detail="Invalid partner_id.")
+
+    svc = VoucherSettlementService(session)
+    try:
+        res = await svc.settle_booking_from_voucher(
+            company_id=effective_company_id,
+            partner_id=effective_partner_id,
+            booking_id=body.booking_id,
+            booking_number=body.booking_number,
+            voucher_id=body.voucher_id,
+            voucher_number=body.voucher_number,
+            voucher_invoice_id=_safe_uuid(body.voucher_invoice_id),
+            sale_journal_id=validated_journal_id,
+            lines=lines,
+            settlement_amount=body.settlement_amount,
+            invoice_date=body.invoice_date,
+            currency_code=body.currency_code,
+            notes=body.notes,
+        )
+        await session.commit()
+    except Exception as exc:
+        await session.rollback()
+        logger.warning("settle_booking_from_voucher_failed", booking_id=body.booking_id, error=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return SettleBookingFromVoucherResponse(
+        settlement_id=res.settlement_id,
+        booking_invoice_id=res.booking_invoice_id,
+        booking_invoice_name=res.booking_invoice_name,
+        booking_invoice_state=res.booking_invoice_state,
+        booking_invoice_total=res.booking_invoice_total,
+        settlement_payment_id=res.settlement_payment_id,
+        settlement_payment_name=res.settlement_payment_name,
+        voucher_invoice_id=res.voucher_invoice_id,
+        voucher_invoice_name=res.voucher_invoice_name,
+        voucher_amount_total=res.voucher_amount_total,
+        voucher_amount_settled=res.voucher_amount_settled,
+        voucher_amount_remaining=res.voucher_amount_remaining,
+        voucher_settlement_status=res.voucher_settlement_status,
+        already_settled=res.already_settled,
+    )
+
+
+@router.post(
+    "/invoices/reverse-voucher-settlement/",
+    summary="Reverse a voucher redemption settlement when a booking is cancelled",
+)
+async def reverse_voucher_settlement_endpoint(
+    body: ReverseVoucherSettlementRequest,
+    _: None = InternalAuth,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    svc = VoucherSettlementService(session)
+    res = await svc.reverse_voucher_settlement(
+        booking_id=body.booking_id,
+        reason=body.reason,
+    )
+    if res is None:
+        return {"success": True, "reversed": False, "detail": "No active voucher settlement found for booking."}
+    await session.commit()
+    return {"success": True, "reversed": True, "data": res}
+
+
+@router.get(
+    "/invoices/by-booking/{booking_id}/",
+    summary="List all invoices linked to a booking (redemption + additional services)",
+)
+async def list_invoices_by_booking_internal(
+    booking_id: str,
+    _: None = InternalAuth,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await session.execute(
+        select(Invoice)
+        .where(
+            Invoice.is_deleted.is_(False),
+            or_(
+                Invoice.parent_booking_id == str(booking_id),
+                (Invoice.source_document_type == "booking") & (Invoice.source_document_id == str(booking_id)),
+            ),
+        )
+        .order_by(Invoice.created_at.asc())
+    )
+    invs = res.scalars().all()
+    items = []
+    for inv in invs:
+        stl_res = await session.execute(
+            select(VoucherInvoiceSettlement)
+            .where(
+                VoucherInvoiceSettlement.booking_invoice_id == inv.id,
+                VoucherInvoiceSettlement.is_reversed.is_(False),
+            )
+            .limit(1)
+        )
+        stl = stl_res.scalar_one_or_none()
+        vou_inv_name = None
+        if stl is not None:
+            v_inv = await session.get(Invoice, stl.voucher_invoice_id)
+            vou_inv_name = v_inv.name if v_inv else None
+        items.append(
+            {
+                "invoice_id": str(inv.id),
+                "invoice_name": inv.name,
+                "invoice_role": inv.invoice_role,
+                "state": inv.state,
+                "amount_total": float(inv.amount_total),
+                "amount_paid": float(inv.amount_paid),
+                "amount_residual": float(inv.amount_residual),
+                "currency_code": inv.currency_code,
+                "invoice_date": inv.invoice_date.isoformat() if inv.invoice_date else None,
+                "source_document_type": inv.source_document_type,
+                "source_document_id": inv.source_document_id,
+                "notes": inv.notes,
+                "settled_by_voucher_invoice_id": str(stl.voucher_invoice_id) if stl else None,
+                "settled_by_voucher_invoice_name": vou_inv_name,
+                "settled_by_voucher_number": stl.voucher_number if stl else None,
+            }
+        )
+    return {"success": True, "data": items}
 
 
 @router.post(
