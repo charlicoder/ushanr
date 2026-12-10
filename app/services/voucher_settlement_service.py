@@ -212,13 +212,19 @@ class VoucherSettlementService:
         self._session = session
         self._engine = engine or double_entry_engine
 
-    async def _find_and_lock_voucher_invoice(
+    async def _find_and_lock_voucher_invoices(
         self,
         *,
         voucher_id: str | None = None,
         voucher_invoice_id: UUID | None = None,
         voucher_number: str | None = None,
-    ) -> Invoice | None:
+    ) -> list[Invoice]:
+        """Locate and lock all active gift voucher purchase invoices for a voucher.
+
+        Supports both:
+          - Single-invoice vouchers (source_document_id == voucher_id)
+          - Split-paid vouchers (source_document_id LIKE '<voucher_id>:split:%')
+        """
         if voucher_invoice_id:
             res = await self._session.execute(
                 select(Invoice)
@@ -227,29 +233,69 @@ class VoucherSettlementService:
             )
             inv = res.scalar_one_or_none()
             if inv is not None:
-                return inv
+                # If this invoice is a split leg, also lock its sibling split legs
+                if inv.source_document_id and ":split:" in inv.source_document_id:
+                    base_id = inv.source_document_id.split(":split:", 1)[0]
+                    sib_res = await self._session.execute(
+                        select(Invoice)
+                        .where(
+                            Invoice.source_document_type.in_(["gift_voucher", "gift_voucher_purchase"]),
+                            Invoice.source_document_id.like(f"{base_id}:split:%"),
+                            Invoice.is_deleted.is_(False),
+                        )
+                        .order_by(Invoice.created_at.asc())
+                        .with_for_update()
+                    )
+                    sibs = list(sib_res.scalars().all())
+                    if sibs:
+                        return sibs
+                return [inv]
 
+        # 1. Exact single-invoice match
         conds = []
         if voucher_id:
             conds.append(Invoice.source_document_id == str(voucher_id))
         if voucher_number:
             conds.append(Invoice.source_document_ref == str(voucher_number))
             conds.append(Invoice.reference == str(voucher_number))
-        if not conds:
-            return None
-
-        res = await self._session.execute(
-            select(Invoice)
-            .where(
-                Invoice.source_document_type.in_(["gift_voucher", "gift_voucher_purchase"]),
-                or_(*conds),
-                Invoice.is_deleted.is_(False),
+        if conds:
+            res = await self._session.execute(
+                select(Invoice)
+                .where(
+                    Invoice.source_document_type.in_(["gift_voucher", "gift_voucher_purchase"]),
+                    or_(*conds),
+                    Invoice.is_deleted.is_(False),
+                )
+                .order_by(Invoice.created_at.desc())
+                .limit(1)
+                .with_for_update()
             )
-            .order_by(Invoice.created_at.desc())
-            .limit(1)
-            .with_for_update()
-        )
-        return res.scalar_one_or_none()
+            exact = res.scalar_one_or_none()
+            if exact is not None:
+                return [exact]
+
+        # 2. Split-payment voucher invoices: source_document_id LIKE '<voucher_id>:split:%'
+        split_conds = []
+        if voucher_id:
+            split_conds.append(Invoice.source_document_id.like(f"{voucher_id}:split:%"))
+        if voucher_number:
+            split_conds.append(Invoice.source_document_ref.like(f"{voucher_number} (Split %)"))
+        if split_conds:
+            res = await self._session.execute(
+                select(Invoice)
+                .where(
+                    Invoice.source_document_type.in_(["gift_voucher", "gift_voucher_purchase"]),
+                    or_(*split_conds),
+                    Invoice.is_deleted.is_(False),
+                )
+                .order_by(Invoice.created_at.asc())
+                .with_for_update()
+            )
+            split_invs = list(res.scalars().all())
+            if split_invs:
+                return split_invs
+
+        return []
 
     async def settle_booking_from_voucher(
         self,
@@ -309,27 +355,32 @@ class VoucherSettlementService:
                 already_settled=True,
             )
 
-        # 2. Lock the parent Gift Voucher Invoice
-        vou_inv = await self._find_and_lock_voucher_invoice(
+        # 2. Lock parent Gift Voucher Invoice(s) — supports both single and split-paid vouchers
+        vou_invs = await self._find_and_lock_voucher_invoices(
             voucher_id=voucher_id,
             voucher_invoice_id=voucher_invoice_id,
             voucher_number=voucher_number,
         )
-        if vou_inv is None:
+        if not vou_invs:
             raise ValidationError(
                 f"Gift voucher invoice not found for voucher '{voucher_number or voucher_id}'."
             )
 
-        vou_total = _q(vou_inv.amount_total)
-        # Auto-initialize legacy un-backfilled voucher invoices on first redemption
-        if vou_inv.voucher_settlement_status == VoucherSettlementStatus.NONE.value:
-            vou_inv.invoice_role = InvoiceRole.GIFT_VOUCHER.value
-            vou_inv.voucher_amount_settled = float(ZERO)
-            vou_inv.voucher_amount_remaining = float(vou_total)
-            vou_inv.voucher_settlement_status = VoucherSettlementStatus.UNSETTLED.value
+        vou_inv = vou_invs[0]
+        # Auto-initialize legacy or split-leg voucher invoices on first redemption
+        for vi in vou_invs:
+            vi_total = _q(vi.amount_total)
+            if vi.voucher_settlement_status == VoucherSettlementStatus.NONE.value:
+                if vi.invoice_role != "split_payment":
+                    vi.invoice_role = InvoiceRole.GIFT_VOUCHER.value
+                vi.voucher_amount_settled = float(ZERO)
+                vi.voucher_amount_remaining = float(vi_total)
+                vi.voucher_settlement_status = VoucherSettlementStatus.UNSETTLED.value
 
-        vou_settled = _q(vou_inv.voucher_amount_settled)
-        vou_remaining = _q(vou_inv.voucher_amount_remaining)
+        vou_total = _q(sum((_q(vi.amount_total) for vi in vou_invs), ZERO))
+        vou_settled = _q(sum((_q(vi.voucher_amount_settled) for vi in vou_invs), ZERO))
+        vou_remaining = _q(sum((_q(vi.voucher_amount_remaining) for vi in vou_invs), ZERO))
+        vou_inv_names_joined = " + ".join(str(vi.name) for vi in vou_invs if vi.name) or str(vou_inv.name or "")
 
         # 3. Compute & validate settlement amount
         lines_total = _q(sum((ln.compute_total() for ln in lines), ZERO))
@@ -380,8 +431,8 @@ class VoucherSettlementService:
         # 5. Create & post Booking Redemption Invoice (Dr 120000 AR / Cr 401000+403000 Revenue)
         inv_svc = InvoiceService(self._session, engine=self._engine)
         ref_label = booking_number or booking_id
-        vou_label = voucher_number or vou_inv.name or voucher_id
-        bk_notes = notes or f"Booking {ref_label} — Redeemed from Gift Voucher {vou_label} (Invoice {vou_inv.name})"
+        vou_label = voucher_number or vou_inv_names_joined or voucher_id
+        bk_notes = notes or f"Booking {ref_label} — Redeemed from Gift Voucher {vou_label} (Invoice {vou_inv_names_joined})"
 
         bk_inv = await inv_svc.create_invoice(
             CreateInvoiceData(
@@ -491,7 +542,38 @@ class VoucherSettlementService:
         bk_inv.state = InvoiceState.PAID.value if bk_residual == ZERO else InvoiceState.PARTIAL.value
         self._session.add(bk_inv)
 
-        # 8. Insert VoucherInvoiceSettlement & update parent Voucher Invoice balances
+        # 8. Update parent Voucher Invoice balance(s) & insert VoucherInvoiceSettlement
+        # (voucher_invoice_settlements.booking_invoice_id is UNIQUE, so one settlement
+        #  row records the full actual_settle while each split-leg voucher invoice has
+        #  its settled/remaining balance updated proportionally/sequentially.)
+        remaining_to_allocate = actual_settle
+        consumed_parts: list[str] = []
+        for vi in vou_invs:
+            if remaining_to_allocate <= ZERO:
+                break
+            vi_total = _q(vi.amount_total)
+            vi_settled = _q(vi.voucher_amount_settled)
+            vi_rem = _q(vi.voucher_amount_remaining)
+            if vi_rem <= ZERO:
+                continue
+            leg_alloc = min(remaining_to_allocate, vi_rem)
+            consumed_parts.append(f"{vi.name}:{leg_alloc:.3f}")
+            vi_new_settled = _q(vi_settled + leg_alloc)
+            vi_new_rem = max(ZERO, _q(vi_total - vi_new_settled))
+            vi.voucher_amount_settled = float(vi_new_settled)
+            vi.voucher_amount_remaining = float(vi_new_rem)
+            vi.voucher_settlement_status = (
+                VoucherSettlementStatus.FULLY_SETTLED.value
+                if vi_new_rem == ZERO
+                else VoucherSettlementStatus.PARTIALLY_SETTLED.value
+            )
+            self._session.add(vi)
+            remaining_to_allocate = _q(remaining_to_allocate - leg_alloc)
+
+        stl_notes = bk_notes
+        if len(consumed_parts) > 1:
+            stl_notes = f"{bk_notes} [split_alloc={','.join(consumed_parts)}]"
+
         settlement = VoucherInvoiceSettlement(
             company_id=effective_company_id,
             voucher_invoice_id=vou_inv.id,
@@ -505,30 +587,27 @@ class VoucherSettlementService:
             currency_code=currency_code,
             settled_at=datetime.now(timezone.utc),
             is_reversed=False,
-            notes=bk_notes,
+            notes=stl_notes,
         )
         self._session.add(settlement)
+        await self._session.flush()
 
-        new_settled = _q(vou_settled + actual_settle)
+        new_settled = _q(sum((_q(vi.voucher_amount_settled) for vi in vou_invs), ZERO))
         new_remaining = max(ZERO, _q(vou_total - new_settled))
-        vou_inv.voucher_amount_settled = float(new_settled)
-        vou_inv.voucher_amount_remaining = float(new_remaining)
-        vou_inv.voucher_settlement_status = (
+        combined_status = (
             VoucherSettlementStatus.FULLY_SETTLED.value
             if new_remaining == ZERO
             else VoucherSettlementStatus.PARTIALLY_SETTLED.value
         )
-        self._session.add(vou_inv)
-        await self._session.flush()
 
         logger.info(
             "voucher_invoice_settled",
-            voucher_invoice=vou_inv.name,
+            voucher_invoice=vou_inv_names_joined,
             booking_invoice=bk_inv.name,
             settlement_payment=stl_pmt.name,
             amount=str(actual_settle),
             voucher_remaining=str(new_remaining),
-            voucher_status=vou_inv.voucher_settlement_status,
+            voucher_status=combined_status,
         )
 
         return VoucherSettlementResult(
@@ -540,11 +619,11 @@ class VoucherSettlementService:
             settlement_payment_id=stl_pmt.id,
             settlement_payment_name=stl_pmt.name,
             voucher_invoice_id=vou_inv.id,
-            voucher_invoice_name=vou_inv.name,
+            voucher_invoice_name=vou_inv_names_joined,
             voucher_amount_total=vou_total,
             voucher_amount_settled=new_settled,
             voucher_amount_remaining=new_remaining,
-            voucher_settlement_status=vou_inv.voucher_settlement_status,
+            voucher_settlement_status=combined_status,
             already_settled=False,
         )
 
@@ -568,21 +647,28 @@ class VoucherSettlementService:
                 VoucherInvoiceSettlement.booking_id == str(booking_id),
                 VoucherInvoiceSettlement.is_reversed.is_(False),
             )
+            .order_by(VoucherInvoiceSettlement.created_at.asc())
             .with_for_update()
         )
-        stl = res.scalar_one_or_none()
-        if stl is None:
+        stls = list(res.scalars().all())
+        if not stls:
             return None
+        stl = stls[0]
 
-        vou_inv = await self._session.execute(
-            select(Invoice).where(Invoice.id == stl.voucher_invoice_id).with_for_update()
-        )
-        vou_inv_obj = vou_inv.scalar_one_or_none()
+        vou_inv_objs: dict[UUID, Invoice] = {}
+        for s_row in stls:
+            vi_res = await self._session.execute(
+                select(Invoice).where(Invoice.id == s_row.voucher_invoice_id).with_for_update()
+            )
+            vi_obj = vi_res.scalar_one_or_none()
+            if vi_obj is not None:
+                vou_inv_objs[vi_obj.id] = vi_obj
+        vou_inv_obj = vou_inv_objs.get(stl.voucher_invoice_id)
         if vou_inv_obj is None:
             return None
 
         eff_date = local_today()
-        rev_amount = _q(stl.amount)
+        rev_amount = _q(sum((_q(s_row.amount) for s_row in stls), ZERO))
         company_id = vou_inv_obj.company_id
 
         # 1. Credit note on booking invoice (if present)
@@ -645,23 +731,54 @@ class VoucherSettlementService:
             )
             await self._engine.create_and_post_entry(self._session, rev_je_data)
 
-        # 3. Mark settlement reversed & restore balances on voucher invoice
-        stl.is_reversed = True
-        self._session.add(stl)
+        # 3. Mark all settlement rows reversed & restore balances on each parent voucher invoice
+        # (including sibling split-leg voucher invoices if this was a split-paid voucher)
+        all_voucher_invs: list[Invoice] = list(vou_inv_objs.values())
+        if stl.voucher_id:
+            sib_res = await self._session.execute(
+                select(Invoice)
+                .where(
+                    Invoice.source_document_type.in_(["gift_voucher", "gift_voucher_purchase"]),
+                    Invoice.source_document_id.like(f"{stl.voucher_id}:split:%"),
+                    Invoice.is_deleted.is_(False),
+                )
+                .order_by(Invoice.created_at.desc())
+                .with_for_update()
+            )
+            for sib in sib_res.scalars().all():
+                if sib.id not in vou_inv_objs:
+                    vou_inv_objs[sib.id] = sib
+                    all_voucher_invs.append(sib)
 
-        vou_total = _q(vou_inv_obj.amount_total)
-        new_settled = max(ZERO, _q(vou_inv_obj.voucher_amount_settled) - rev_amount)
-        new_remaining = min(vou_total, _q(vou_total - new_settled))
-        vou_inv_obj.voucher_amount_settled = float(new_settled)
-        vou_inv_obj.voucher_amount_remaining = float(new_remaining)
-        if new_settled == ZERO:
-            vou_inv_obj.voucher_settlement_status = VoucherSettlementStatus.UNSETTLED.value
-        elif new_remaining == ZERO:
-            vou_inv_obj.voucher_settlement_status = VoucherSettlementStatus.FULLY_SETTLED.value
-        else:
-            vou_inv_obj.voucher_settlement_status = VoucherSettlementStatus.PARTIALLY_SETTLED.value
-        self._session.add(vou_inv_obj)
+        for s_row in stls:
+            s_row.is_reversed = True
+            self._session.add(s_row)
+
+        rem_to_restore = rev_amount
+        for vi_obj in all_voucher_invs:
+            if rem_to_restore <= ZERO:
+                break
+            vi_total = _q(vi_obj.amount_total)
+            vi_settled = _q(vi_obj.voucher_amount_settled)
+            if vi_settled <= ZERO:
+                continue
+            restore_leg = min(rem_to_restore, vi_settled)
+            vi_new_settled = max(ZERO, _q(vi_settled - restore_leg))
+            vi_new_remaining = min(vi_total, _q(vi_total - vi_new_settled))
+            vi_obj.voucher_amount_settled = float(vi_new_settled)
+            vi_obj.voucher_amount_remaining = float(vi_new_remaining)
+            if vi_new_settled == ZERO:
+                vi_obj.voucher_settlement_status = VoucherSettlementStatus.UNSETTLED.value
+            elif vi_new_remaining == ZERO:
+                vi_obj.voucher_settlement_status = VoucherSettlementStatus.FULLY_SETTLED.value
+            else:
+                vi_obj.voucher_settlement_status = VoucherSettlementStatus.PARTIALLY_SETTLED.value
+            self._session.add(vi_obj)
+            rem_to_restore = _q(rem_to_restore - restore_leg)
+
         await self._session.flush()
+        new_settled = _q(sum((_q(v.voucher_amount_settled) for v in vou_inv_objs.values()), ZERO))
+        new_remaining = _q(sum((_q(v.voucher_amount_remaining) for v in vou_inv_objs.values()), ZERO))
 
         return {
             "settlement_id": str(stl.id),

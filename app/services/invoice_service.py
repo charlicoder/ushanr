@@ -1117,19 +1117,22 @@ class InvoiceService:
             )
             pmt = pmt_res.scalars().first()
             if pmt:
-                alloc = PaymentAllocation(
-                    payment_id=pmt.id,
-                    invoice_id=invoice.id,
-                    amount=float(paid),
-                    currency_code=invoice.currency_code,
-                    allocation_date=local_today(),
-                )
-                self._session.add(alloc)
-                new_pmt_residual = max(ZERO, Decimal(str(pmt.amount_residual)) - paid)
-                pmt.amount_residual = float(new_pmt_residual)
-                if new_pmt_residual == ZERO:
-                    pmt.state = PaymentState.RECONCILED.value
-                self._session.add(pmt)
+                pmt_res_amt = Decimal(str(pmt.amount_residual or 0))
+                alloc_amt = min(paid, pmt_res_amt) if pmt_res_amt > ZERO else paid
+                if alloc_amt > ZERO:
+                    alloc = PaymentAllocation(
+                        payment_id=pmt.id,
+                        invoice_id=invoice.id,
+                        amount=float(alloc_amt),
+                        currency_code=invoice.currency_code,
+                        allocation_date=local_today(),
+                    )
+                    self._session.add(alloc)
+                    new_pmt_residual = max(ZERO, pmt_res_amt - alloc_amt)
+                    pmt.amount_residual = float(new_pmt_residual)
+                    if new_pmt_residual == ZERO:
+                        pmt.state = PaymentState.RECONCILED.value
+                    self._session.add(pmt)
 
         self._session.add(invoice)
         await self._session.flush()

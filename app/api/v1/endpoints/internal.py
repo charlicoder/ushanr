@@ -446,6 +446,41 @@ async def create_invoice_from_source(
         )
         existing_invoice = existing.scalars().first()
 
+    # Guard against creating a 3rd full-amount invoice when split-leg invoices
+    # (source_document_id = "<id>:split:1", "<id>:split:2") already exist for
+    # the same source document.
+    if (
+        existing_invoice is None
+        and body.source_document_id
+        and ":split:" not in str(body.source_document_id)
+        and str(body.invoice_role or "").strip().lower() != "split_payment"
+    ):
+        split_prefix = f"{body.source_document_id}:split:%"
+        split_existing = await session.execute(
+            select(Invoice)
+            .where(
+                Invoice.source_document_type == body.source_document_type,
+                Invoice.source_document_id.like(split_prefix),
+                Invoice.is_deleted.is_(False),
+            )
+            .order_by(Invoice.created_at.asc())
+        )
+        split_inv = split_existing.scalars().first()
+        if split_inv is not None:
+            logger.info(
+                "internal_invoice_skipped_split_legs_exist",
+                existing_split_invoice_id=str(split_inv.id),
+                existing_split_invoice_name=split_inv.name,
+                source_type=body.source_document_type,
+                source_id=body.source_document_id,
+            )
+            return InvoiceCreatedResponse(
+                invoice_id=split_inv.id,
+                invoice_name=split_inv.name,
+                state=split_inv.state,
+                amount_total=Decimal(str(split_inv.amount_total or 0)),
+            )
+
     if existing_invoice is not None:
         # If existing invoice exists and caller indicates payment has completed, update to PAID
         if is_paid_signal and existing_invoice.state != InvoiceState.PAID.value:

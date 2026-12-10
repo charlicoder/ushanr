@@ -275,8 +275,6 @@ pg_dump -h ushspa-rds.ctwc6q4ycjwz.ap-south-1.rds.amazonaws.com -p 5432 \
   -f ushanr_prod_db.dump
 
 
-
-
 pg_restore -h localhost -p 5432 \
   -U postgres \
   -d ushauth_prod \
